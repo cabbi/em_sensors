@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "em_log.h"
+#include "em_defs.h"
 #include "em_i2c.h"
 
 
@@ -26,9 +27,14 @@ public:
      : m_initialized(false),
        m_i2c(sharedI2c),
        m_addr(0),
+       m_filter(IirFilter::OFF),
        m_isBme280(false) {}
 
     ~EmBmx280() = default;
+
+    bool isInitialized() const {
+        return m_initialized;
+    }
 
     bool isBme280() const { 
         return m_initialized && m_isBme280; 
@@ -57,6 +63,32 @@ public:
         return read(temperature, pressure, &humidity);
     }
 
+    // Soft-reset the sensor into sleep/default state and clear initialization
+    bool end() {
+        bool success = false;
+        if (m_addr != 0) {
+            // Register 0xE0 = 0xB6 triggers a full Power-On Reset (returns sensor to Sleep Mode)
+            success = write_register(0xE0, 0xB6);
+            if (success) {
+                tDelay(5, true); // Wait for NVM calibration reload (~2 ms per datasheet)
+            }
+        }
+        m_initialized = false;
+        m_addr = 0;
+        // We do not reset the filter member since it can be reused in the 'reinit' method!
+        m_isBme280 = false;
+        return success;
+    } 
+
+    bool reinit() {
+        uint8_t prevAddr = m_addr;
+        end();
+        if (prevAddr == 0) {
+            return false;
+        }
+        return begin(prevAddr, m_filter);
+    }    
+
 private:
     bool read(float &temperature, float &pressure, float *humidity);
 
@@ -72,6 +104,7 @@ private:
     bool m_initialized;
     EmI2c& m_i2c;
     uint8_t m_addr;
+    IirFilter m_filter;
     bool m_isBme280;
 
     // T & P Calib coefficients
@@ -90,6 +123,7 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
     }
 
     m_addr = addr;
+    m_filter = filter;
     m_initialized = false;
 
     uint8_t id = 0;
@@ -162,19 +196,37 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
         return false;
     }
 
+    // the BMP280 needs about 5–8 ms (with x1 oversampling) to complete its very first ADC conversion
+    tDelay(10, true);     
     m_initialized = true;
     return true;
 }
 
 inline bool EmBmx280::read(float& temperature, float& pressure, float* humidity) {
+    temperature = 0;
+    pressure = 0;
+    if (humidity) *humidity = 0;
+    if (!m_initialized) {
+        return false;
+    } 
+
     size_t read_len = m_isBme280 ? 8 : 6;
     uint8_t data[8]; 
     
-    if (!read_register(0xF7, data, read_len)) return false;
+    if (!read_register(0xF7, data, read_len)) {
+        m_initialized = false;
+        return false;
+    }
 
     // Process 20-bit raw analog signals
     int32_t adc_P = ((int32_t)data[0] << 12) | ((int32_t)data[1] << 4) | ((int32_t)data[2] >> 4);
     int32_t adc_T = ((int32_t)data[3] << 12) | ((int32_t)data[4] << 4) | ((int32_t)data[5] >> 4);
+
+    // 0x80000 is the Power-On Reset value when the sensor is in Sleep Mode (unconfigured after reconnect)
+    if (adc_T == 0x80000 || adc_P == 0x80000) {
+        m_initialized = false;
+        return false;
+    }
 
     // Temperature Compensation Formula
     int32_t var1 = ((((adc_T >> 3) - ((int32_t)dig_T1 << 1))) * ((int32_t)dig_T2)) >> 11;
