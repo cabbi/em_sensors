@@ -8,6 +8,8 @@
 #include "driver/gpio.h"
 #include "esp_rom_sys.h"
 
+// NOTE:
+// We implement all inline to avoid fixed I2C dependency in the project using this sensor library
 
 // A I2C wrapper around the ESP's one just to have a layer in case
 // of future support of new frameworks (e.g. Arduino)

@@ -7,10 +7,21 @@
 #include "em_defs.h"
 #include "em_i2c.h"
 
+// Action returned by the read fault callback after reaching the fault threshold
+enum class FaultCallbackAction : uint8_t {
+    SuppressUntilReset = 0, // Fire once for this fault episode until resetReadErrorCount() or a good read
+    ResetErrorCount    = 1, // Reset error count to 0 so it can trigger again after threshold errors
+};
 
 // The class for reading values from the BME280 and BMP280 devices
 class EmBmx280 {
 public:
+    // Read fault callback prototype.
+    // The callback is called when a read error occurs and the number of read errors reaches the defined threshold.
+    // Please note that the callback will block the calling thread until it returns.
+    // It is recommended to keep the callback short and non-blocking.
+    typedef FaultCallbackAction (*ReadFaultCallback)(EmBmx280& sensor, uint8_t errorCount, void* userData);
+
     static constexpr uint8_t ADDRESS_0 = 0x76;
     static constexpr uint8_t ADDRESS_1 = 0x77;
 
@@ -28,7 +39,12 @@ public:
        m_i2c(sharedI2c),
        m_addr(0),
        m_filter(IirFilter::OFF),
-       m_isBme280(false) {}
+       m_isBme280(false),
+       m_onReadError(nullptr),
+       m_errorCallbackThreshold(1),
+       m_errorCallbackUserData(nullptr),
+       m_readErrorCount(0),
+       m_callbackSuppressed(false) {}
 
     ~EmBmx280() = default;
 
@@ -55,12 +71,12 @@ public:
 
     // Read temperature [deg.C] and pressure [hPa] data
     bool read(float &temperature, float &pressure) {
-        return read(temperature, pressure, nullptr);
+        return read_(temperature, pressure, nullptr);
     }   
 
     // Read temperature [deg.C], pressure [hPa] and humidity [%] (BME280 ONLY!)
     bool read(float &temperature, float &pressure, float &humidity) {
-        return read(temperature, pressure, &humidity);
+        return read_(temperature, pressure, &humidity);
     }
 
     // Soft-reset the sensor into sleep/default state and clear initialization
@@ -68,7 +84,7 @@ public:
         bool success = false;
         if (m_addr != 0) {
             // Register 0xE0 = 0xB6 triggers a full Power-On Reset (returns sensor to Sleep Mode)
-            success = write_register(0xE0, 0xB6);
+            success = write_register_(0xE0, 0xB6);
             if (success) {
                 tDelay(5, true); // Wait for NVM calibration reload (~2 ms per datasheet)
             }
@@ -77,6 +93,8 @@ public:
         m_addr = 0;
         // We do not reset the filter member since it can be reused in the 'reinit' method!
         m_isBme280 = false;
+        m_readErrorCount = 0;
+        m_callbackSuppressed = false;
         return success;
     } 
 
@@ -89,15 +107,53 @@ public:
         return begin(prevAddr, m_filter);
     }    
 
-private:
-    bool read(float &temperature, float &pressure, float *humidity);
+    void setReadFaultCallback(ReadFaultCallback cb, 
+                              uint8_t threshold = 10, 
+                              void* userData = nullptr) {
+        m_onReadError = cb;
+        m_errorCallbackThreshold = (threshold == 0) ? 1 : threshold;
+        m_errorCallbackUserData = userData;
+        m_callbackSuppressed = false;
+    }
 
-    bool write_register(uint8_t reg, uint8_t value) {
+    void clearReadFaultCallback() {
+        m_onReadError = nullptr;
+        m_errorCallbackThreshold = 1;
+        m_errorCallbackUserData = nullptr;
+        m_callbackSuppressed = false;
+    }
+
+    void resetReadErrorCount() {
+        m_readErrorCount = 0;
+        m_callbackSuppressed = false;
+    }
+
+private:
+    void recordReadError_() {
+        if (m_readErrorCount < UINT8_MAX) {
+            ++m_readErrorCount;
+        }
+        if (!m_callbackSuppressed &&
+            m_onReadError != nullptr &&
+            m_readErrorCount >= m_errorCallbackThreshold) {
+            FaultCallbackAction action = m_onReadError(*this, m_readErrorCount, m_errorCallbackUserData);
+            if (action == FaultCallbackAction::ResetErrorCount) {
+                m_readErrorCount = 0;
+                m_callbackSuppressed = false;
+            } else {
+                m_callbackSuppressed = true;
+            }
+        }
+    }
+
+    bool read_(float &temperature, float &pressure, float *humidity);
+
+    bool write_register_(uint8_t reg, uint8_t value) {
         uint8_t data[2] = { reg, value };
         return m_i2c.write(m_addr, data, 2);
     }
 
-    bool read_register(uint8_t reg, uint8_t* buffer, size_t length) {
+    bool read_register_(uint8_t reg, uint8_t* buffer, size_t length) {
         return m_i2c.write_read(m_addr, &reg, 1, buffer, length);
     }
 
@@ -106,6 +162,12 @@ private:
     uint8_t m_addr;
     IirFilter m_filter;
     bool m_isBme280;
+
+    ReadFaultCallback m_onReadError;
+    uint8_t m_errorCallbackThreshold;
+    void* m_errorCallbackUserData;   
+    ts_uint8 m_readErrorCount;
+    bool m_callbackSuppressed;
 
     // T & P Calib coefficients
     uint16_t dig_T1; int16_t dig_T2; int16_t dig_T3;
@@ -116,6 +178,9 @@ private:
     uint8_t dig_H1;  int16_t dig_H2; uint8_t dig_H3; int16_t dig_H4; int16_t dig_H5; int8_t dig_H6;
 };
 
+// NOTE:
+// We implement all inline to avoid fixed I2C dependency in the project using this sensor library
+
 inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
     // Already initialized with this address?
     if (m_initialized && m_addr == addr) {
@@ -125,10 +190,12 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
     m_addr = addr;
     m_filter = filter;
     m_initialized = false;
+    m_readErrorCount = 0;
+    m_callbackSuppressed = false;
 
     uint8_t id = 0;
     // Read Hardware Chip ID (Register 0xD0)
-    if (!read_register(0xD0, &id, 1)) {
+    if (!read_register_(0xD0, &id, 1)) {
         return false;
     }
 
@@ -142,7 +209,7 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
 
     // Read standard T & P calibration coefficients (Registers 0x88 to 0xA1 = 24 bytes)
     uint8_t calib[24]; 
-    if (!read_register(0x88, calib, 24)) return false;
+    if (!read_register_(0x88, calib, 24)) return false;
 
     dig_T1 = (uint16_t)((calib[1] << 8) | calib[0]);
     dig_T2 = (int16_t)((calib[3] << 8)  | calib[2]);
@@ -160,12 +227,12 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
     // Read BME280-specific humidity calibration coefficients
     if (m_isBme280) {
         uint8_t h_calib_1;
-        if (!read_register(0xA1, &h_calib_1, 1)) return false;
+        if (!read_register_(0xA1, &h_calib_1, 1)) return false;
         dig_H1 = h_calib_1;
 
         // Reads 7 bytes mapping to registers 0xE1 through 0xE7 sequentially
         uint8_t h_calib_2[7]; 
-        if (!read_register(0xE1, h_calib_2, 7)) return false;
+        if (!read_register_(0xE1, h_calib_2, 7)) return false;
         
         dig_H2 = (int16_t)((h_calib_2[1] << 8) | h_calib_2[0]);
         dig_H3 = h_calib_2[2];
@@ -181,18 +248,18 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
         dig_H6 = (int8_t)h_calib_2[6];
 
         // Set BME280 humidity oversampling to x1 (Register 0xF2)
-        if (!write_register(0xF2, 0x01)) return false;
+        if (!write_register_(0xF2, 0x01)) return false;
     }
 
     // Configure hardware IIR Filter setting inside config register (0xF5)
     uint8_t config_val = (static_cast<uint8_t>(filter) << 2);
-    if (!write_register(0xF5, config_val)) {
+    if (!write_register_(0xF5, config_val)) {
         return false;
     }
 
     // Configure operational mode: Normal Mode, Temp x1, Press x1 (Register 0xF4)
     uint8_t ctrl_meas = (1 << 5) | (1 << 2) | 3; 
-    if (!write_register(0xF4, ctrl_meas)) {
+    if (!write_register_(0xF4, ctrl_meas)) {
         return false;
     }
 
@@ -202,19 +269,21 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter) {
     return true;
 }
 
-inline bool EmBmx280::read(float& temperature, float& pressure, float* humidity) {
+inline bool EmBmx280::read_(float& temperature, float& pressure, float* humidity) {
     temperature = 0;
     pressure = 0;
     if (humidity) *humidity = 0;
     if (!m_initialized) {
+        recordReadError_();
         return false;
     } 
 
     size_t read_len = m_isBme280 ? 8 : 6;
     uint8_t data[8]; 
     
-    if (!read_register(0xF7, data, read_len)) {
+    if (!read_register_(0xF7, data, read_len)) {
         m_initialized = false;
+        recordReadError_();
         return false;
     }
 
@@ -225,6 +294,7 @@ inline bool EmBmx280::read(float& temperature, float& pressure, float* humidity)
     // 0x80000 is the Power-On Reset value when the sensor is in Sleep Mode (unconfigured after reconnect)
     if (adc_T == 0x80000 || adc_P == 0x80000) {
         m_initialized = false;
+        recordReadError_();
         return false;
     }
 
@@ -272,6 +342,9 @@ inline bool EmBmx280::read(float& temperature, float& pressure, float* humidity)
             *humidity = 0.0f; // Explicit safety zero out for standard BMP units
         }
     }
+    // Read was successful, lets reset the error counter and suppression state
+    m_readErrorCount = 0;
+    m_callbackSuppressed = false;
     return true;
 }
 
