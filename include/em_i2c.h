@@ -6,7 +6,9 @@
 #include <i2c.hpp>
 
 #include "driver/gpio.h"
+#include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "freertos/FreeRTOS.h"
 
 // NOTE:
 // We implement all inline to avoid fixed I2C dependency in the project using this sensor library
@@ -19,7 +21,7 @@ public:
           gpio_num_t sclPin, 
           bool autoInit = true,
           i2c_port_t port = (i2c_port_t)-1, 
-          uint32_t timeoutMs = 10,
+          uint32_t timeoutMs = 50,  // Raised to at least 2 RTOS ticks (see 'safeTimeoutMs_')
           uint32_t clkSpeed = 100000,
           bool externalPullup = true) :
         espp::I2c(Config {
@@ -29,7 +31,7 @@ public:
             .scl_io_num = sclPin,
             .sda_pullup_en = externalPullup ? GPIO_PULLUP_DISABLE : GPIO_PULLUP_ENABLE,
             .scl_pullup_en = externalPullup ? GPIO_PULLUP_DISABLE : GPIO_PULLUP_ENABLE,
-            .timeout_ms = timeoutMs,
+            .timeout_ms = safeTimeoutMs_(timeoutMs),
             .clk_speed = clkSpeed,
             .auto_init = false, // Handled by begin() below so recoverBus_() always runs
             .log_level = espp::Logger::Verbosity::WARN
@@ -45,7 +47,9 @@ public:
         if (isInitialized()) {
             return true;
         }
-        recoverBus_();
+        if (!recoverBus_()) {
+            ESP_LOGW("EmI2c", "Bus recovery failed (SDA or SCL held low): trying to init anyway");
+        }
         std::error_code err;
         init(err);
         return err.value() == ESP_OK;
@@ -74,7 +78,20 @@ public:
     virtual gpio_num_t getSclGpio() const { return config_.scl_io_num; }
 
 protected:
-    // The 9-clock pulse bus recovery routine
+    // The I2C driver waits 'timeout_ms / portTICK_PERIOD_MS' ticks: a 1 tick wait ends at the next
+    // tick (i.e. anywhere between 0 and 1 tick period), so a normal transfer might time out.
+    // Lets wait at least 2 full ticks (e.g. 10 ms at 100 Hz would be just 1 tick).
+    static uint32_t safeTimeoutMs_(uint32_t timeoutMs) {
+        const uint32_t minTimeoutMs = 2 * portTICK_PERIOD_MS + 1;
+        if (timeoutMs < minTimeoutMs) {
+            timeoutMs = minTimeoutMs;
+        }
+        // Round up to the next tick multiple (the driver truncates)
+        return ((timeoutMs + portTICK_PERIOD_MS - 1) / portTICK_PERIOD_MS) * portTICK_PERIOD_MS;
+    }
+
+    // The 9-clock pulse bus recovery routine.
+    // Returns true if the bus is idle (SDA and SCL high) at the end.
     bool recoverBus_() {
         if (isInitialized()) {
             return false; // Do not bit-bang while peripheral owns the pins
@@ -93,6 +110,11 @@ protected:
         gpio_set_level(sda, 1);
         gpio_set_level(scl, 1);
         esp_rom_delay_us(10);
+
+        // SCL held low (e.g. short circuit or a slave stretching forever): nothing we can do
+        if (gpio_get_level(scl) == 0) {
+            return false;
+        }
 
         // If SDA is already HIGH, bus is idle and healthy
         if (gpio_get_level(sda) == 1) {
