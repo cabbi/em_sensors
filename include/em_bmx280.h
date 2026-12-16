@@ -51,7 +51,7 @@ public:
        m_i2c(sharedI2c),
        m_addr(0),
        m_filter(IirFilter::OFF),
-       m_standby(StandbyTime::MS_1000),
+       m_standby(StandbyTime::MS_500),
        m_isBme280(false),
        m_onReadError(nullptr),
        m_errorCallbackThreshold(1),
@@ -83,7 +83,7 @@ public:
 
     bool begin(uint8_t addr,
                IirFilter filter = IirFilter::OFF,
-               StandbyTime standby = StandbyTime::MS_1000);
+               StandbyTime standby = StandbyTime::MS_500);
 
     // Read temperature [deg.C] and pressure [hPa] data
     bool read(float &temperature, float &pressure) {
