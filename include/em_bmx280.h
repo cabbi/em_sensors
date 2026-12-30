@@ -213,8 +213,10 @@ inline bool EmBmx280::begin(uint8_t addr, IirFilter filter, StandbyTime standby)
     m_filter = filter;
     m_standby = standby;
     m_initialized = false;
-    m_readErrorCount = 0;
-    m_callbackSuppressed = false;
+    // NOTE: the read error count and the callback suppression are NOT reset here: a fault
+    //       episode ends only on a good read (or by 'end'/'resetReadErrorCount'). Resetting
+    //       them here would keep the count below the callback threshold whenever the caller
+    //       retries 'begin' between failed reads (i.e. the read fault callback never called).
 
     uint8_t id = 0;
     // Read Hardware Chip ID (Register 0xD0)
